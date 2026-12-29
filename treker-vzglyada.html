@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Трекер взгляда</title>
+<style>
+body{margin:0;height:100vh;overflow:hidden;background:#101c2c;color:#eef4fa;font:18px system-ui,sans-serif}
+#panel{position:fixed;inset:0;display:grid;place-content:center;justify-items:center;gap:16px;text-align:center;padding:20px}
+button{font:inherit;padding:12px 24px;border:0;border-radius:6px;background:#ffd23f;color:#101c2c;cursor:pointer}
+video{position:fixed;right:12px;bottom:12px;width:180px;transform:scaleX(-1);border-radius:8px}
+.dot{position:fixed;border-radius:50%;transform:translate(-50%,-50%);pointer-events:none;display:none}
+#cal{width:22px;height:22px;background:#ff5d5d;box-shadow:0 0 0 8px #ff5d5d55}
+#eye{width:40px;height:40px;border:4px solid #ffd23f}
+#aim{width:90px;height:90px;background:#3ddc97}
+#info{position:fixed;left:12px;bottom:12px}
+#movie{position:fixed;left:0;top:0;width:100%;height:calc(100% - 70px);background:#000;display:none}
+#cv{position:fixed;left:0;top:0;pointer-events:none}
+#bar{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);display:none;gap:8px;white-space:nowrap}
+#bar label{padding:12px 24px;border-radius:6px;background:#ffd23f;color:#101c2c;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="panel">
+<h1>Трекер взгляда</h1>
+<p id="msg">Сядьте лицом к свету, примерно в 50–60 см от экрана. Во время калибровки смотрите на красную точку и старайтесь не двигать головой.</p>
+<button id="go">Включить камеру и откалибровать</button>
+</div>
+<video id="movie" playsinline></video><canvas id="cv"></canvas>
+<video id="vid" muted playsinline></video>
+<div id="aim" class="dot"></div><div id="cal" class="dot"></div><div id="eye" class="dot"></div>
+<div id="info"></div>
+<div id="bar"><label>Выбрать видео<input type="file" id="file" accept="video/*" hidden></label>
+<button id="stop">Стоп</button><button id="replay">Повтор со взглядом</button><button id="heat">Тепловая карта</button></div>
+<script type="module">
+const $=id=>document.getElementById(id);
+const CDN='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+let fl,mode='idle',samples=[],model,target,sm,score=0,dwell=0,prev=0,lastT=-1,rec=[],busy=false;
+const movie=$('movie'),cv=$('cv'),g=cv.getContext('2d');
+
+function features(r){
+  const P=r.faceLandmarks[0],W=$('vid').videoWidth,H=$('vid').videoHeight;
+  const B=Object.fromEntries(r.faceBlendshapes[0].categories.map(c=>[c.categoryName,c.score]));
+  if((B.eyeBlinkLeft+B.eyeBlinkRight)/2>.5)return null;
+  // положение зрачка относительно уголков глаза
+  const eye=(a,b,iris)=>{
+    const ax=P[a].x*W,ay=P[a].y*H,dx=P[b].x*W-ax,dy=P[b].y*H-ay,L=Math.hypot(dx,dy);
+    const ix=P[iris].x*W-ax-dx/2,iy=P[iris].y*H-ay-dy/2;
+    return[(ix*dx+iy*dy)/L/L,(iy*dx-ix*dy)/L/L];
+  };
+  const a=eye(33,133,468),b=eye(362,263,473),u=(a[0]+b[0])/2,v=(a[1]+b[1])/2;
+  const m=r.facialTransformationMatrixes[0].data;
+  const h=B.eyeLookOutLeft+B.eyeLookInRight-B.eyeLookInLeft-B.eyeLookOutRight;
+  const w=B.eyeLookDownLeft+B.eyeLookDownRight-B.eyeLookUpLeft-B.eyeLookUpRight;
+  return[u,v,h,w,m[8],m[9],m[12]/50,m[13]/50,m[14]/50,u*u,v*v,u*v];
+}
+
+// гребневая регрессия: признаки глаз -> точка на экране
+function train(data){
+  const n=data.length,k=data[0].f.length;
+  const mean=[...Array(k)].map((_,j)=>data.reduce((s,d)=>s+d.f[j],0)/n);
+  const std=mean.map((mu,j)=>Math.sqrt(data.reduce((s,d)=>s+(d.f[j]-mu)**2,0)/n)||1);
+  const norm=f=>[1,...f.map((x,j)=>(x-mean[j])/std[j])];
+  const X=data.map(d=>norm(d.f));
+  const solve=key=>{
+    const A=[...Array(k+1)].map((_,i)=>[...[...Array(k+1)].map((_,j)=>X.reduce((s,x)=>s+x[i]*x[j],0)+(i===j&&i?n*.02:0)),X.reduce((s,x,r)=>s+x[i]*data[r][key],0)]);
+    for(let i=0;i<=k;i++)for(let r=0;r<=k;r++)if(r!==i){const q=A[r][i]/A[i][i];A[r]=A[r].map((x,c)=>x-q*A[i][c]);}
+    return A.map((row,i)=>row[k+1]/row[i]);
+  };
+  const wx=solve('x'),wy=solve('y');
+  return f=>{const z=norm(f);return[z.reduce((s,v,i)=>s+v*wx[i],0),z.reduce((s,v,i)=>s+v*wy[i],0)];};
+}
+
+const place=(el,x,y)=>{el.style.display='block';el.style.left=x*innerWidth+'px';el.style.top=y*innerHeight+'px';};
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+
+// прямоугольник самого кадра внутри плеера (без чёрных полей)
+function box(){
+  const W=innerWidth,H=innerHeight-70,k=Math.min(W/movie.videoWidth,H/movie.videoHeight),w=movie.videoWidth*k,h=movie.videoHeight*k;
+  return[(W-w)/2,(H-h)/2,w,h];
+}
+const clear=()=>{cv.width=innerWidth;cv.height=innerHeight;};
+function buttons(list){for(const id of['stop','replay','heat'])$(id).hidden=!list.includes(id);}
+function spot(x,y,r,color){g.fillStyle=color;g.beginPath();g.arc(x,y,r,0,7);g.fill();}
+
+function drawReplay(){
+  clear();
+  const[x0,y0,w,h]=box(),t=movie.currentTime;
+  const tail=rec.filter(q=>q.t<=t&&q.t>t-1);
+  tail.forEach((q,i)=>spot(x0+q.x*w,y0+q.y*h,i===tail.length-1?28:6,i===tail.length-1?'#ffd23faa':'#ffd23f66'));
+}
+
+function heatmap(){
+  movie.pause();mode='idle';clear();
+  const[x0,y0,w,h]=box(),r=Math.max(30,w*.06);
+  for(const q of rec){
+    const x=x0+q.x*w,y=y0+q.y*h,gr=g.createRadialGradient(x,y,0,x,y,r);
+    gr.addColorStop(0,'rgba(255,70,0,.08)');gr.addColorStop(1,'rgba(255,70,0,0)');
+    spot(x,y,r,gr);
+  }
+}
+
+function finish(){
+  movie.pause();mode='idle';clear();
+  buttons(rec.length?['replay','heat']:[]);
+  $('info').textContent=rec.length?'Запись готова':'Взгляд не записался';
+}
+
+$('file').onchange=e=>{
+  const file=e.target.files[0];
+  if(!file)return;
+  mode='idle';rec=[];clear();buttons(['stop']);
+  $('aim').style.display=$('eye').style.display='none';
+  movie.onloadeddata=()=>{sm=null;mode='watch';movie.play();$('info').textContent='Идёт запись взгляда';};
+  movie.onerror=()=>{$('info').textContent='Браузер не открыл этот файл. Попробуйте MP4 или WebM.';};
+  movie.style.display='block';$('vid').style.opacity=0;
+  movie.src=URL.createObjectURL(file);
+  e.target.value='';
+};
+movie.onclick=()=>movie.paused?movie.play():movie.pause();
+movie.onended=()=>{if(mode==='watch')finish();else if(mode==='replay')buttons(['replay','heat']);};
+$('stop').onclick=finish;
+$('replay').onclick=()=>{mode='replay';movie.currentTime=0;movie.play();buttons(['heat']);$('info').textContent='Повтор';};
+$('heat').onclick=()=>{heatmap();buttons(['replay']);$('info').textContent='Чем ярче пятно, тем дольше смотрели';};
+
+async function calibrate(){
+  busy=true;movie.pause();movie.style.display='none';$('bar').style.display='none';$('vid').style.opacity=1;clear();$('info').textContent='';
+  $('panel').style.display='none';$('aim').style.display=$('eye').style.display='none';
+  samples=[];mode='idle';
+  for(const y of[.07,.5,.93])for(const x of[.05,.5,.95]){
+    target={x,y};place($('cal'),x,y);
+    await sleep(900);mode='collect';await sleep(1300);mode='idle';
+  }
+  $('cal').style.display='none';
+  if(samples.length<90){
+    busy=false;$('panel').style.display='grid';$('msg').textContent='Лицо или глаза было плохо видно. Добавьте света и попробуйте ещё раз.';return;
+  }
+  model=train(samples);sm=null;score=0;rec=[];mode='play';newAim();
+  busy=false;buttons([]);$('bar').style.display='flex';
+}
+
+function newAim(){target={x:.15+Math.random()*.7,y:.15+Math.random()*.7};dwell=0;place($('aim'),target.x,target.y);}
+
+function loop(now){
+  requestAnimationFrame(loop);
+  const dt=Math.min(100,now-prev);prev=now;
+  if(mode==='replay')drawReplay();
+  const vid=$('vid');
+  if(vid.currentTime===lastT)return;
+  lastT=vid.currentTime;
+  const r=fl.detectForVideo(vid,now);
+  if(!r.faceLandmarks.length){$('info').textContent='Лицо не найдено';return;}
+  const f=features(r);
+  if(!f)return;
+  if(mode==='collect')samples.push({f,x:target.x,y:target.y});
+  if(mode!=='play'&&mode!=='watch')return;
+  const p=model(f).map(v=>Math.max(0,Math.min(1,v)));
+  // сглаживание: сильное при дрожании, слабое при быстром переводе взгляда
+  const a=sm?Math.min(.5,.08+Math.hypot(p[0]-sm[0],p[1]-sm[1])):1;
+  sm=sm?sm.map((v,i)=>v+(p[i]-v)*a):p;
+  if(mode==='watch'){
+    if(!movie.paused){const[x0,y0,w,h]=box();rec.push({t:movie.currentTime,x:(sm[0]*innerWidth-x0)/w,y:(sm[1]*innerHeight-y0)/h});}
+    return;
+  }
+  place($('eye'),...sm);
+  const hit=Math.hypot((sm[0]-target.x)*innerWidth,(sm[1]-target.y)*innerHeight)<110;
+  dwell=hit?dwell+dt:0;
+  $('aim').style.opacity=1-dwell/1200;
+  if(dwell>800){score++;newAim();}
+  $('info').textContent=`Сбито взглядом: ${score}. Клавиша R: калибровка заново`;
+}
+
+$('go').onclick=async()=>{
+  if(fl)return calibrate();
+  $('go').disabled=true;$('msg').textContent='Разрешите доступ к камере…';
+  try{
+    if(!navigator.mediaDevices)throw new Error('здесь камера недоступна, откройте скачанный файл в Chrome');
+    $('vid').srcObject=await navigator.mediaDevices.getUserMedia({video:{width:1280,height:720,facingMode:'user'}});
+    await $('vid').play();
+    $('msg').textContent='Камера включена. Загружаю модель, нужен интернет…';
+    const{FaceLandmarker,FilesetResolver}=await import(CDN+'/vision_bundle.mjs');
+    const lm=await FaceLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(CDN+'/wasm'),{
+      baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'},
+      runningMode:'VIDEO',outputFaceBlendshapes:true,outputFacialTransformationMatrixes:true});
+    fl=lm;requestAnimationFrame(loop);
+    $('go').disabled=false;calibrate();
+  }catch(e){
+    $('go').disabled=false;$('msg').textContent=e.name==='NotAllowedError'
+      ?'Доступ к камере запрещён. Откройте скачанный файл в Chrome и разрешите камеру (значок слева от адреса), потом обновите страницу.'
+      :'Не получилось: '+e.message;
+  }
+};
+addEventListener('keydown',e=>{if(e.code==='KeyR'&&model&&!busy)calibrate();});
+</script>
+</body>
+</html>
